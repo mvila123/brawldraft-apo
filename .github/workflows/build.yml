@@ -19,8 +19,8 @@ jobs:
           flutter create --org com.tuempresa --project-name brawldraft_ai --platforms=android .
           cp /tmp/main.dart lib/main.dart && cp /tmp/pubspec.yaml pubspec.yaml
           
-          # 🔥 Forzar Gradle 8.9 (la versión que exige Flutter)
-          sed -i 's|distributionUrl=.*|distributionUrl=https\\://services.gradle.org/distributions/gradle-8.9-all.zip|' android/gradle/wrapper/gradle-wrapper.properties
+          # 🔥 Forzar Gradle 9.5.0 que es el que exige Flutter ahora
+          sed -i 's|distributionUrl=.*|distributionUrl=https\\://services.gradle.org/distributions/gradle-9.5.0-bin.zip|' android/gradle/wrapper/gradle-wrapper.properties
       
       - name: Parchar nativo, manifest y gradle
         run: |
