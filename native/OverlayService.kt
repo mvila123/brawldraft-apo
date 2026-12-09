@@ -4,6 +4,7 @@ import android.app.*
 import android.content.*
 import android.content.pm.ServiceInfo
 import android.graphics.*
+import android.graphics.drawable.GradientDrawable
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.media.ImageReader
@@ -12,7 +13,10 @@ import android.media.projection.MediaProjectionManager
 import android.os.*
 import android.speech.tts.TextToSpeech
 import android.view.*
+import android.view.animation.TranslateAnimation
+import android.widget.LinearLayout
 import android.widget.TextView
+import android.widget.Toast
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
@@ -22,8 +26,11 @@ import java.util.*
 class OverlayService : Service() {
     private lateinit var wm: WindowManager
     private var btn: TextView? = null
-    private var panel: TextView? = null
+    private var panel: LinearLayout? = null
+    private var tvTitle: TextView? = null
+    private var tvAction: TextView? = null
     private var panelOn = false
+    
     private var proj: MediaProjection? = null
     private var reader: ImageReader? = null
     private var vd: VirtualDisplay? = null
@@ -32,16 +39,28 @@ class OverlayService : Service() {
     private var w = 0
     private var h = 0
     private val ui = Handler(Looper.getMainLooper())
-    private val hide = Runnable { hidePanel() }
 
-    private val modes = mapOf(
-        "Gem Grab" to listOf("GEM GRAB", "ATRAPAGEMAS"),
-        "Brawl Ball" to listOf("BRAWL BALL", "BALON BRAWL", "BALÓN BRAWL"),
-        "Heist" to listOf("HEIST", "ATRACO"),
-        "Bounty" to listOf("BOUNTY", "CAZA ESTELAR"),
-        "Hot Zone" to listOf("HOT ZONE", "ZONA ESTRAT"),
-        "Knockout" to listOf("KNOCKOUT", "NOQUEO")
-    )
+    private var isScanning = false
+    private var isProcessing = false
+    private var scanCount = 0
+    private val maxScans = 25 
+    private val scanIntervalMs = 800L 
+    
+    private val scanRunnable = object : Runnable {
+        override fun run() {
+            if (!isScanning) return
+            if (!isProcessing) {
+                isProcessing = true
+                scanCount++
+                takeScanPhoto()
+            }
+            if (scanCount < maxScans && isScanning) {
+                ui.postDelayed(this, scanIntervalMs) 
+            } else {
+                stopScan()
+            }
+        }
+    }
 
     override fun onBind(i: Intent?): IBinder? = null
 
@@ -50,30 +69,31 @@ class OverlayService : Service() {
         if (i == null) { stopSelf(); return START_NOT_STICKY }
         startFg()
         wm = getSystemService(WINDOW_SERVICE) as WindowManager
-        cfg = JSONObject(i.getStringExtra("cfg") ?: "{}")
-        val data = i.getParcelableExtra<Intent>("data")
-        if (data == null) { stopSelf(); return START_NOT_STICKY }
+        cfg = try { JSONObject(i.getStringExtra("cfg") ?: "{}") } catch(e:Exception) { JSONObject() }
+        
+        val data = i.getParcelableExtra<Intent>("data") ?: return START_NOT_STICKY
         val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-        proj = mpm.getMediaProjection(i.getIntExtra("code", 0), data)
-        proj?.registerCallback(object : MediaProjection.Callback() { override fun onStop() { stopSelf() } }, ui)
-        setupCapture()
-        addButton()
-        tts = TextToSpeech(this) { if (it == TextToSpeech.SUCCESS) tts?.language = Locale("es", "AR") }
+        
+        try {
+            proj = mpm.getMediaProjection(i.getIntExtra("code", 0), data)
+            proj?.registerCallback(object : MediaProjection.Callback() { override fun onStop() { stopSelf() } }, ui)
+            setupCapture()
+            addButton()
+            tts = TextToSpeech(this) { if (it == TextToSpeech.SUCCESS) tts?.language = Locale("es", "AR") }
+        } catch (e: Exception) { stopSelf() }
         return START_NOT_STICKY
     }
 
     private fun startFg() {
         val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
         if (Build.VERSION.SDK_INT >= 26) nm.createNotificationChannel(NotificationChannel("bd", "BrawlDraft", NotificationManager.IMPORTANCE_LOW))
-        val n = Notification.Builder(this, "bd").setContentTitle("BrawlDraft activo")
-            .setContentText("Tocá BD en el draft. Mantené apretado BD para cerrar.")
-            .setSmallIcon(android.R.drawable.ic_menu_camera).build()
+        val n = Notification.Builder(this, "bd").setContentTitle("BrawlDraft V2.0").setContentText("Escáner listo.").setSmallIcon(android.R.drawable.ic_menu_camera).build()
         if (Build.VERSION.SDK_INT >= 29) startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION) else startForeground(1, n)
     }
 
     private fun setupCapture() {
         val dm = resources.displayMetrics
-        w = (dm.widthPixels * 0.6f).toInt(); h = (dm.heightPixels * 0.6f).toInt()
+        w = (dm.widthPixels * 0.5f).toInt(); h = (dm.heightPixels * 0.5f).toInt() 
         reader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2)
         vd = proj?.createVirtualDisplay("bd", w, h, dm.densityDpi, DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, reader!!.surface, null, null)
     }
@@ -83,96 +103,156 @@ class OverlayService : Service() {
     private fun addButton() {
         btn = TextView(this).apply {
             text = "BD"; setTextColor(Color.WHITE); gravity = Gravity.CENTER; textSize = 14f
-            setBackgroundColor(0xCC7B1FA2.toInt())
-            setOnClickListener { analyzeScreen() }
+            setBackgroundColor(0xCC7B1FA2.toInt()) 
+            setOnClickListener { toggleScan() }
             setOnLongClickListener { stopSelf(); true }
         }
-        val lp = WindowManager.LayoutParams(dp(48), dp(48), WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+        val lp = WindowManager.LayoutParams(dp(56), dp(56), WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT).apply { gravity = Gravity.START or Gravity.CENTER_VERTICAL }
-        wm.addView(btn, lp)
+        try { wm.addView(btn, lp) } catch (e: Exception) {}
+    }
+
+    private fun toggleScan() {
+        if (isScanning) stopScan() else startScan()
+    }
+
+    private fun startScan() {
+        isScanning = true
+        scanCount = 0
+        isProcessing = false
+        btn?.text = "🔴"
+        btn?.setBackgroundColor(0xCCFF0000.toInt())
+        Toast.makeText(this, "Escáner ACTIVADO", Toast.LENGTH_SHORT).show()
+        scanRunnable.run()
+    }
+
+    private fun stopScan() {
+        isScanning = false
+        btn?.text = "BD"
+        btn?.setBackgroundColor(0xCC7B1FA2.toInt())
+        hidePanel()
+    }
+
+    private fun takeScanPhoto() {
+        ui.postDelayed({
+            try {
+                val bmp = grab()
+                if (bmp == null) { isProcessing = false; return@postDelayed }
+                
+                TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS).process(InputImage.fromBitmap(bmp, 0))
+                    .addOnSuccessListener { 
+                        isProcessing = false
+                        processText(it.text.uppercase()) 
+                    }
+                    .addOnFailureListener { isProcessing = false }
+            } catch(e:Exception) { isProcessing = false }
+        }, 100)
+    }
+
+    private fun processText(text: String) {
+        if (text.contains("VS") || text.contains("PREPARATE") || text.contains("CARGANDO") || text.contains("VICTORIA")) {
+            stopScan()
+            return
+        }
+
+        var teamContext = "DRAFT DETECTADO"
+        if (text.contains("AZUL") && (text.contains("BAN") || text.contains("BANEAR"))) teamContext = "AZUL • BANEAR"
+        else if (text.contains("ROJO") && (text.contains("BAN") || text.contains("BANEAR"))) teamContext = "ROJO • BANEAR"
+        else if (text.contains("AZUL")) teamContext = "AZUL • ELEGIR"
+        else if (text.contains("ROJO")) teamContext = "ROJO • ELEGIR"
+
+        if (teamContext == "DRAFT DETECTADO" && text.length < 20) return
+
+        try {
+            val meta = cfg.optJSONObject("meta") ?: return
+            var mode = "Brawl Ball"
+            val modes = mapOf("Brawl Ball" to listOf("BRAWL BALL", "BALON"), "Gem Grab" to listOf("GEM GRAB", "ATRAPAGEMAS"))
+            for ((m, al) in modes) if (al.any { text.contains(it) }) mode = m
+            
+            val orderArr = meta.optJSONObject(mode) ?: meta.optJSONObject("Brawl Ball") ?: return
+            val topBrawlers = mutableListOf<String>()
+            val keys = orderArr.keys()
+            while(keys.hasNext()) {
+                val k = keys.next()
+                val wr = orderArr.optJSONObject(k)?.optDouble("wr_global", 50.0) ?: 50.0
+                if (wr > 52.0) topBrawlers.add(k)
+            }
+            topBrawlers.sortDescending()
+            
+            val pool = cfg.optJSONArray("pool")?.let { arr -> List(arr.length()) { arr.getString(it) } } ?: emptyList()
+            val bestPick = pool.firstOrNull { it in topBrawlers } ?: pool.firstOrNull() ?: "Spike"
+            val bestBan = topBrawlers.firstOrNull { it !in pool } ?: "Frank"
+
+            if (teamContext.contains("BANEAR")) {
+                show("$teamContext|🚫 BANEA: $bestBan")
+            } else {
+                show("$teamContext|✅ ELIGE: $bestPick")
+            }
+        } catch (e: Exception) {}
     }
 
     private fun show(msg: String) {
-        if (panel == null) panel = TextView(this).apply {
-            setTextColor(Color.WHITE); textSize = 13f; setPadding(dp(10), dp(6), dp(10), dp(6)); setBackgroundColor(0xDD000000.toInt())
+        ui.post {
+            try {
+                if (panel == null) {
+                    panel = LinearLayout(this).apply {
+                        orientation = LinearLayout.VERTICAL
+                        setPadding(dp(20), dp(16), dp(20), dp(16))
+                        background = GradientDrawable().apply {
+                            setColor(0xF21E1E1E.toInt()); cornerRadius = dp(16).toFloat(); setStroke(dp(2), 0xFFD4AF37.toInt())
+                        }
+                        elevation = dp(10).toFloat()
+                    }
+                    tvTitle = TextView(this).apply { setTextColor(0xFFD4AF37.toInt()); textSize = 14f; setTypeface(null, Typeface.BOLD) }
+                    tvAction = TextView(this).apply { setTextColor(Color.WHITE); textSize = 20f; setTypeface(null, Typeface.BOLD); setPadding(0, dp(8), 0, 0) }
+                    panel!!.addView(tvTitle); panel!!.addView(tvAction)
+                }
+                
+                val parts = msg.split("|")
+                if (parts.size == 2) { 
+                    if (tvTitle!!.text != parts[0] || tvAction!!.text != parts[1]) {
+                        tvTitle!!.text = parts[0]; tvAction!!.text = parts[1] 
+                    }
+                }
+
+                if (!panelOn) {
+                    val lp = WindowManager.LayoutParams(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.WRAP_CONTENT,
+                        WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY, WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE, PixelFormat.TRANSLUCENT)
+                        .apply { gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL; y = dp(30); width = resources.displayMetrics.widthPixels - dp(40) }
+                    wm.addView(panel, lp); panelOn = true
+                    val anim = TranslateAnimation(0f, 0f, -200f, 0f); anim.duration = 300; panel!!.startAnimation(anim)
+                }
+            } catch(e:Exception) {}
         }
-        panel!!.text = msg
-        if (!panelOn) {
-            val lp = WindowManager.LayoutParams(WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
-                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE, PixelFormat.TRANSLUCENT)
-                .apply { gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL; y = dp(24) }
-            wm.addView(panel, lp); panelOn = true
-        }
-        ui.removeCallbacks(hide); ui.postDelayed(hide, 10000)
     }
 
-    private fun hidePanel() { if (panelOn) { wm.removeView(panel); panelOn = false } }
+    private fun hidePanel() { 
+        ui.post {
+            try { 
+                if (panelOn) { 
+                    val anim = TranslateAnimation(0f, 0f, 0f, -200f); anim.duration = 300; panel!!.startAnimation(anim)
+                    ui.postDelayed({ try { wm.removeView(panel) } catch(e:Exception){}; panelOn = false }, 300)
+                } 
+            } catch(e:Exception){}
+        }
+    }
 
     private fun grab(): Bitmap? {
-        val img = reader?.acquireLatestImage() ?: return null
-        val pl = img.planes[0]
-        val pad = pl.rowStride - pl.pixelStride * w
-        val full = Bitmap.createBitmap(w + pad / pl.pixelStride, h, Bitmap.Config.ARGB_8888)
-        full.copyPixelsFromBuffer(pl.buffer); img.close()
-        return Bitmap.createBitmap(full, 0, 0, w, h)
-    }
-
-    private fun analyzeScreen() {
-        hidePanel(); btn?.visibility = View.INVISIBLE
-        ui.postDelayed({
-            val bmp = grab()
-            btn?.visibility = View.VISIBLE
-            if (bmp == null) { show("No pude capturar. Tocá BD de nuevo."); return@postDelayed }
-            TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS).process(InputImage.fromBitmap(bmp, 0))
-                .addOnSuccessListener { recommend(it.text.uppercase()) }
-                .addOnFailureListener { show("No pude leer la pantalla.") }
-        }, 300)
-    }
-
-    private fun recommend(text: String) {
-        val sp = getSharedPreferences("FlutterSharedPreferences", MODE_PRIVATE)
-        val legend = sp.getBoolean("flutter.legend", false)
-        
-        if (!legend) {
-            val now = System.currentTimeMillis()
-            val lastUsed = sp.getLong("flutter.lastDraftTime", 0L)
-            val twelveHoursMs = 12 * 60 * 60 * 1000L
-            if (now - lastUsed < twelveHoursMs) {
-                show("Draft gratis usado. Esperá 12 horas o hacete LEYENDA para seguir.")
-                return
-            }
-            sp.edit().putLong("flutter.lastDraftTime", now).apply()
-        }
-
-        val meta = cfg.getJSONObject("meta")
-        var mode = cfg.optString("mode")
-        for ((m, al) in modes) if (al.any { text.contains(it) }) mode = m
-        val order = meta.getJSONArray(mode).let { a -> List(a.length()) { a.getString(it) } }
-        val all = cfg.getJSONArray("all").let { a -> List(a.length()) { a.getString(it) } }
-        val taken = all.filter { Regex("(?<![A-Z])" + Regex.escape(it) + "(?![A-Z])").containsMatchIn(text) }
-        val pool = cfg.getJSONArray("pool").let { a -> List(a.length()) { a.getString(it) } }.filter { it !in taken }
-        val solo = cfg.getJSONArray("solo").let { a -> List(a.length()) { a.getString(it) } }
-        val tr = cfg.getJSONObject("trophies")
-        
-        fun score(n: String): Double {
-            val i = order.indexOf(n)
-            return (if (i < 0) 0 else 10 - i) + tr.optInt(n, 0) / 100.0 + (if (cfg.optBoolean("week1") && n in solo) 8 else 0) + (if (cfg.optBoolean("violet") && i >= 0) 3 else 0)
-        }
-        
-        val top = pool.sortedByDescending { score(it) }.take(3)
-        if (top.isEmpty()) { show("Sin picks disponibles en tu pool."); return }
-        val ban = order.firstOrNull { it !in top && it !in taken } ?: order.first()
-        show("$mode\nPicá: ${top.joinToString(" · ")}\nBan: $ban" +
-            (if (taken.isNotEmpty()) "\nYa pickeados: ${taken.joinToString(", ")}" else "") +
-            (if (cfg.optBoolean("debug")) "\n[leído: ${text.replace("\n", " ").take(90)}]" else ""))
-        if (legend && cfg.optBoolean("voice")) tts?.speak("Picá ${top[0]}, baneá $ban", TextToSpeech.QUEUE_FLUSH, null, "bd")
+        try {
+            val img = reader?.acquireLatestImage() ?: return null
+            val pl = img.planes[0]
+            val pad = pl.rowStride - pl.pixelStride * w
+            val full = Bitmap.createBitmap(w + pad / pl.pixelStride, h, Bitmap.Config.ARGB_8888)
+            full.copyPixelsFromBuffer(pl.buffer); img.close()
+            return Bitmap.createBitmap(full, 0, 0, w, h)
+        } catch(e:Exception) { return null }
     }
 
     override fun onDestroy() {
+        isScanning = false
         ui.removeCallbacksAndMessages(null)
-        if (panelOn) wm.removeView(panel)
-        btn?.let { wm.removeView(it) }
+        if (panelOn) try { wm.removeView(panel) } catch(e:Exception){}
+        btn?.let { try { wm.removeView(it) } catch(e:Exception){} }
         vd?.release(); reader?.close(); proj?.stop(); tts?.shutdown()
         super.onDestroy()
     }
