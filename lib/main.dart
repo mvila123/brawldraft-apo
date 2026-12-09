@@ -172,7 +172,7 @@ class App extends StatelessWidget {
   Widget build(BuildContext c) => MaterialApp(
         title: 'BrawlDraft AI', debugShowCheckedModeBanner: false,
         theme: ThemeData.dark(useMaterial3: true).copyWith(
-            colorScheme: ColorScheme.fromSeed(seed: Colors.purpleAccent, brightness: Brightness.dark)),
+            colorScheme: ColorScheme.fromSeed(seedColor: Colors.purpleAccent, brightness: Brightness.dark)),
         home: ListenableBuilder(listenable: st, builder: (_, __) => st.tag == null ? Onboarding(st) : Home(st)),
       );
 }
