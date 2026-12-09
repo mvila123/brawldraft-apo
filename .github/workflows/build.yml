@@ -19,7 +19,7 @@ jobs:
           flutter create --org com.tuempresa --project-name brawldraft_ai --platforms=android .
           cp /tmp/main.dart lib/main.dart && cp /tmp/pubspec.yaml pubspec.yaml
           
-          # 🔥 Forzar Gradle 9.5.0 que es el que exige Flutter ahora
+          # 🔥 Forzar Gradle 9.5.0
           sed -i 's|distributionUrl=.*|distributionUrl=https\\://services.gradle.org/distributions/gradle-9.5.0-bin.zip|' android/gradle/wrapper/gradle-wrapper.properties
       
       - name: Parchar nativo, manifest y gradle
@@ -31,7 +31,7 @@ jobs:
           s=open(p).read()
           perms=''.join('<uses-permission android:name="android.permission.%s"/>\n    '%x for x in ['INTERNET','SYSTEM_ALERT_WINDOW','FOREGROUND_SERVICE','FOREGROUND_SERVICE_MEDIA_PROJECTION','POST_NOTIFICATIONS'])
           s=s.replace('<application',perms+'<application',1)
-          s=s.replace('</application>','<service android:name=".OverlayService" android:foregroundServiceType="mediaProjection" android:exported="false"/>\n        <meta-data android:name="com.google.android.gms.ads.APPLICATION_ID" android:value="ca-app-pub-3940256099942544~3347511713"/>\n    </application>',1)
+          s=s.replace('</application>','<service android:name=".OverlayService" android:foregroundServiceType="mediaProjection" android:exported="false"/>\n    </application>',1)
           open(p,'w').write(s)
           PY
           sed -i 's/minSdk = flutter.minSdkVersion/minSdk = 23/; s/minSdkVersion flutter.minSdkVersion/minSdkVersion 23/' android/app/build.gradle* || true
