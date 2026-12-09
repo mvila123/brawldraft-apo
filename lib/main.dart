@@ -1,22 +1,17 @@
 // BrawlDraft AI - Asistente no oficial para Brawl Stars.
 import 'dart:async';
 import 'dart:convert';
-import 'dart:ui' as ui;
 import 'package:flutter/services.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_tts/flutter_tts.dart';
-import 'package:google_mobile_ads/google_mobile_ads.dart';
 import 'package:http/http.dart' as http;
 import 'package:in_app_purchase/in_app_purchase.dart';
-import 'package:intl/intl.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 // ---------- CONFIG ----------
 const kApiBase = String.fromEnvironment('BS_API_BASE', defaultValue: 'https://api.brawlstars.com/v1');
 const kApiKey = String.fromEnvironment('BS_API_KEY');
 const kProductId = 'leyenda_monthly';
-const kInterstitialId = 'ca-app-pub-3940256099942544/1033173712'; 
-const kEnableExitAd = false; 
 final kSeasonStart = DateTime(2026, 11, 1); 
 const kRanks = ['Diamante I', 'Diamante II', 'Diamante III', 'Mítico I', 'Mítico II', 'Mítico III', 'Legendario', 'Maestro'];
 
@@ -49,7 +44,7 @@ class Bro {
 class St extends ChangeNotifier {
   final SharedPreferences p;
   Map? player; bool loading = false; String? error; bool tilt = false;
-  bool brawlOpen = false; bool cancelEntryAd = false; ProductDetails? product; StreamSubscription? _sub;
+  bool cancelEntryAd = false; ProductDetails? product; StreamSubscription? _sub;
   final tts = FlutterTts();
 
   St(this.p) {
@@ -94,7 +89,6 @@ class St extends ChangeNotifier {
     } catch (e) { error = '$e'; loading = false; notifyListeners(); return false; }
   }
 
-  // 1 draft gratis cada 12 horas
   bool useDraft() {
     if (legend) return true; 
     final now = DateTime.now().millisecondsSinceEpoch;
@@ -105,25 +99,6 @@ class St extends ChangeNotifier {
       return true;
     }
     return false;
-  }
-
-  bool canShowAd() {
-    if (legend || brawlOpen) return false;
-    final last = p.getInt('lastAd') ?? 0;
-    return DateTime.now().millisecondsSinceEpoch - last > 2 * 3600 * 1000;
-  }
-  
-  void showInterstitial({VoidCallback? onDone}) {
-    InterstitialAd.load(adUnitId: kInterstitialId, request: const AdRequest(),
-      adLoadCallback: InterstitialAdLoadCallback(
-        onAdLoaded: (ad) {
-          if (cancelEntryAd || !canShowAd()) { ad.dispose(); onDone?.call(); return; }
-          p.setInt('lastAd', DateTime.now().millisecondsSinceEpoch);
-          ad.fullScreenContentCallback = FullScreenContentCallback(
-              onAdDismissedFullScreenContent: (a) { a.dispose(); onDone?.call(); });
-          ad.show();
-        },
-        onAdFailedToLoad: (_) => onDone?.call()));
   }
 
   Future<void> loadProduct() async {
@@ -188,7 +163,6 @@ class St extends ChangeNotifier {
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  await MobileAds.instance.initialize();
   runApp(App(St(await SharedPreferences.getInstance())));
 }
 
@@ -228,31 +202,18 @@ class Home extends StatefulWidget {
 }
 
 class _HomeState extends State<Home> {
-  St get st => widget.st; bool adNote = false;
-  @override
-  void initState() {
-    super.initState();
-    st.cancelEntryAd = false;
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (st.canShowAd()) st.showInterstitial(onDone: () { if (mounted && !st.legend) setState(() => adNote = true); });
-    });
-  }
-
+  St get st => widget.st; 
   @override
   Widget build(BuildContext c) => ListenableBuilder(listenable: st, builder: (_, __) {
-          final b = [...st.bros]..sort((a, b) => b.trophies.compareTo(a.trophies));
           return Scaffold(
             appBar: AppBar(title: Text(st.legend ? 'BrawlDraft · LEYENDA' : 'BrawlDraft · Diamante'),
                 actions: [IconButton(icon: const Icon(Icons.settings), onPressed: () => Navigator.push(c, MaterialPageRoute(builder: (_) => Settings(st))))]),
             body: ListView(padding: const EdgeInsets.all(16), children: [
-              if (adNote) Card(child: ListTile(
-                  title: const Text('Mientras jugás, nunca vas a ver otro anuncio. ¿Querés sacarlo para siempre?'),
-                  trailing: TextButton(onPressed: () => Navigator.push(c, MaterialPageRoute(builder: (_) => Legend(st))), child: const Text('LEYENDA')))),
               Text('${st.player?['name'] ?? ''}  ${st.tag}', style: const TextStyle(fontSize: 20, fontWeight: FontWeight.bold)),
               Text('Copas: ${st.player?['trophies']} · Rango: ${kRanks[st.rank]}'),
               const SizedBox(height: 12),
               FilledButton.icon(icon: const Icon(Icons.sports_esports), label: const Text('Empezar Draft'),
-                  onPressed: () { st.cancelEntryAd = true; Navigator.push(c, MaterialPageRoute(builder: (_) => Draft(st))); }),
+                  onPressed: () { Navigator.push(c, MaterialPageRoute(builder: (_) => Draft(st))); }),
               const SizedBox(height: 8),
               FilledButton.tonalIcon(icon: const Icon(Icons.bubble_chart), label: const Text('Activar botón flotante'),
                   onPressed: () async { final m = await st.startFloating(); if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(m))); }),
@@ -304,7 +265,7 @@ class Legend extends StatelessWidget {
   Widget build(BuildContext c) => Scaffold(appBar: AppBar(title: const Text('LEYENDA')), body: ListenableBuilder(listenable: st, builder: (_, __) {
         final pd = st.product; 
         return Padding(padding: const EdgeInsets.all(24), child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-          const Text('Sin anuncios, drafts ilimitados, voz y Anti-Tilt.', style: TextStyle(fontSize: 18)),
+          const Text('Drafts ilimitados, voz y Anti-Tilt.', style: TextStyle(fontSize: 18)),
           const SizedBox(height: 24),
           if (st.legend) const Text('Ya sos LEYENDA. 💜', textAlign: TextAlign.center)
           else if (pd == null) const Text('Precio no disponible. Probá desde Google Play.', textAlign: TextAlign.center)
