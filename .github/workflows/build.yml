@@ -12,11 +12,16 @@ jobs:
         with: { distribution: temurin, java-version: '17' }
       - uses: subosito/flutter-action@v2
         with: { channel: stable, cache: true }
+      
       - name: Generar proyecto Android
         run: |
           cp lib/main.dart /tmp/main.dart && cp pubspec.yaml /tmp/pubspec.yaml
           flutter create --org com.tuempresa --project-name brawldraft_ai --platforms=android .
           cp /tmp/main.dart lib/main.dart && cp /tmp/pubspec.yaml pubspec.yaml
+          
+          # 🔥 PARCHE: Forzar Gradle 8.7 para que google_mobile_ads no falle
+          sed -i 's|distributionUrl=.*|distributionUrl=https\\://services.gradle.org/distributions/gradle-8.7-all.zip|' android/gradle/wrapper/gradle-wrapper.properties
+      
       - name: Parchar nativo, manifest y gradle
         run: |
           D=$(dirname $(find android -name MainActivity.kt | head -1))
