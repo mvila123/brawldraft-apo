@@ -16,7 +16,6 @@ import android.view.*
 import android.view.animation.TranslateAnimation
 import android.widget.LinearLayout
 import android.widget.TextView
-import android.widget.Toast
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
@@ -40,11 +39,12 @@ class OverlayService : Service() {
     private var h = 0
     private val ui = Handler(Looper.getMainLooper())
 
+    // Configuración del escáner
     private var isScanning = false
     private var isProcessing = false
     private var scanCount = 0
-    private val maxScans = 25 
-    private val scanIntervalMs = 800L 
+    private val maxScans = 25 // Aprox 20 segundos de escaneo (suficiente para un draft)
+    private val scanIntervalMs = 800L // 0.8 segundos por foto
     
     private val scanRunnable = object : Runnable {
         override fun run() {
@@ -122,7 +122,6 @@ class OverlayService : Service() {
         isProcessing = false
         btn?.text = "🔴"
         btn?.setBackgroundColor(0xCCFF0000.toInt())
-        Toast.makeText(this, "Escáner ACTIVADO", Toast.LENGTH_SHORT).show()
         scanRunnable.run()
     }
 
@@ -137,7 +136,9 @@ class OverlayService : Service() {
         ui.postDelayed({
             try {
                 val bmp = grab()
-                if (bmp == null) { isProcessing = false; return@postDelayed }
+                if (bmp == null) { 
+                    isProcessing = false; return@postDelayed 
+                }
                 
                 TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS).process(InputImage.fromBitmap(bmp, 0))
                     .addOnSuccessListener { 
@@ -145,30 +146,38 @@ class OverlayService : Service() {
                         processText(it.text.uppercase()) 
                     }
                     .addOnFailureListener { isProcessing = false }
-            } catch(e:Exception) { isProcessing = false }
-        }, 100)
+            } catch(e:Exception) { 
+                isProcessing = false 
+            }
+        }, 100) // Pequeña pausa para no saturar el procesador del teléfono
     }
 
     private fun processText(text: String) {
-        if (text.contains("VS") || text.contains("PREPARATE") || text.contains("CARGANDO") || text.contains("VICTORIA")) {
+        // Si detecta que el draft terminó o la partida arrancó, apaga el escáner
+        if (text.contains("VS") && text.contains("CARGANDO") || text.contains("PREPARATE") || text.contains("VICTORIA")) {
             stopScan()
             return
         }
 
+        // Detectar equipo y acción
         var teamContext = "DRAFT DETECTADO"
         if (text.contains("AZUL") && (text.contains("BAN") || text.contains("BANEAR"))) teamContext = "AZUL • BANEAR"
         else if (text.contains("ROJO") && (text.contains("BAN") || text.contains("BANEAR"))) teamContext = "ROJO • BANEAR"
         else if (text.contains("AZUL")) teamContext = "AZUL • ELEGIR"
         else if (text.contains("ROJO")) teamContext = "ROJO • ELEGIR"
 
-        if (teamContext == "DRAFT DETECTADO" && text.length < 20) return
+        // Si no hay información de draft relevante, no hace nada y sigue escaneando
+        if (teamContext == "DRAFT DETECTADO" && text.length < 15) return
 
         try {
             val meta = cfg.optJSONObject("meta") ?: return
+            
+            // Detección de modo
             var mode = "Brawl Ball"
             val modes = mapOf("Brawl Ball" to listOf("BRAWL BALL", "BALON"), "Gem Grab" to listOf("GEM GRAB", "ATRAPAGEMAS"))
             for ((m, al) in modes) if (al.any { text.contains(it) }) mode = m
             
+            // Lógica de selección basada en el JSON
             val orderArr = meta.optJSONObject(mode) ?: meta.optJSONObject("Brawl Ball") ?: return
             val topBrawlers = mutableListOf<String>()
             val keys = orderArr.keys()
@@ -183,6 +192,7 @@ class OverlayService : Service() {
             val bestPick = pool.firstOrNull { it in topBrawlers } ?: pool.firstOrNull() ?: "Spike"
             val bestBan = topBrawlers.firstOrNull { it !in pool } ?: "Frank"
 
+            // Mostrar notificación flotante
             if (teamContext.contains("BANEAR")) {
                 show("$teamContext|🚫 BANEA: $bestBan")
             } else {
