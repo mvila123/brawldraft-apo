@@ -1,175 +1,177 @@
-import 'dart:async';
 import 'dart:convert';
-import 'package:flutter/services.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_tts/flutter_tts.dart';
 import 'package:http/http.dart' as http;
-import 'package:in_app_purchase/in_app_purchase.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
-// --- CONFIGURACIÓN ---
-const kMetaUrl = 'https://mvila123.github.io/brawldraft-meta/meta.json'; 
-const kApiBase = String.fromEnvironment('BS_API_BASE', defaultValue: 'https://bsproxy.royaleapi.dev/v1');
-const kApiKey = String.fromEnvironment('BS_API_KEY');
-const kProductId = 'leyenda_monthly';
-const kRanks = ['Diamante I', 'Diamante II', 'Diamante III', 'Mítico I', 'Mítico II', 'Mítico III', 'Legendario', 'Maestro'];
+const kMetaUrl = 'https://mvila123.github.io/brawldraft-meta/meta.json';
+// Proxy de RoyaleAPI para la API oficial de Brawl Stars (tu API key debe tener la IP del proxy permitida)
+const kProxy = 'https://bsproxy.royaleapi.dev/v1';
+const kGold = Color(0xFFF5C542);
+const _chan = MethodChannel('bd/native');
 
-class Bro {
-  final String name; final int power, trophies;
-  Bro(this.name, this.power, this.trophies);
-  Map<String, dynamic> toJson() => {'n': name, 'p': power, 't': trophies};
-  factory Bro.fromJson(Map j) => Bro(j['n'], j['p'], j['t']);
-  factory Bro.fromApi(Map j) => Bro((j['name'] as String).toUpperCase(), j['power'] ?? 1, j['trophies'] ?? 0);
-}
+void main() => runApp(const BrawlDraftApp());
 
-class St extends ChangeNotifier {
-  final SharedPreferences p;
-  Map? player; bool loading = false; String? error; 
-  Map<String, dynamic>? metaData; 
-  bool metaLoading = false;
-  ProductDetails? product; StreamSubscription? _sub;
-  final tts = FlutterTts();
-
-  St(this.p) {
-    final c = p.getString('cache');
-    if (c != null) player = jsonDecode(c);
-    final m = p.getString('metaCache');
-    if (m != null) metaData = jsonDecode(m);
-    _sub = InAppPurchase.instance.purchaseStream.listen(_onPurchase);
-    InAppPurchase.instance.restorePurchases();
-    loadProduct();
-    loadMeta(); 
-  }
-
-  String? get tag => p.getString('tag');
-  bool get legend => p.getBool('legend') ?? false;
-  int get rank => p.getInt('rank') ?? 0;
-  List<Bro> get bros => ((player?['bros'] as List?) ?? []).map((e) => Bro.fromJson(e)).toList();
-
-  Future<void> loadMeta() async {
-    metaLoading = true; notifyListeners();
-    try {
-      final r = await http.get(Uri.parse(kMetaUrl)).timeout(const Duration(seconds: 10));
-      if (r.statusCode == 200) {
-        metaData = jsonDecode(r.body);
-        await p.setString('metaCache', r.body); 
-      }
-    } catch (e) {}
-    metaLoading = false; notifyListeners();
-  }
-
-  Map<String, String> get _h => {'Authorization': 'Bearer $kApiKey'};
-  String _enc(String t) => Uri.encodeComponent(t.startsWith('#') ? t : '#$t');
-
-  Future<bool> connect(String t) async {
-    loading = true; error = null; notifyListeners();
-    try {
-      final r = await http.get(Uri.parse('$kApiBase/players/${_enc(t.trim().toUpperCase())}'), headers: _h).timeout(const Duration(seconds: 10));
-      if (r.statusCode != 200) throw 'Error ${r.statusCode}. Revisa tu Tag.';
-      final j = jsonDecode(r.body);
-      player = {
-        'name': j['name'], 'trophies': j['trophies'], 
-        'bros': (j['brawlers'] as List).map((b) => Bro.fromApi(b).toJson()).toList(),
-      };
-      await p.setString('tag', t.trim().toUpperCase());
-      await p.setString('cache', jsonEncode(player));
-      loading = false; notifyListeners(); return true;
-    } catch (e) { error = '$e'; loading = false; notifyListeners(); return false; }
-  }
-
-  Future<void> loadProduct() async {
-    try {
-      final r = await InAppPurchase.instance.queryProductDetails({kProductId});
-      if (r.productDetails.isNotEmpty) { product = r.productDetails.first; notifyListeners(); }
-    } catch (_) {}
-  }
-  
-  void _onPurchase(List<PurchaseDetails> list) async {
-    for (final d in list) {
-      if (d.productID == kProductId && (d.status == PurchaseStatus.purchased || d.status == PurchaseStatus.restored)) {
-        await p.setBool('legend', true); notifyListeners();
-      }
-      if (d.pendingCompletePurchase) await InAppPurchase.instance.completePurchase(d);
-    }
-  }
-  void buy() { if (product != null) InAppPurchase.instance.buyNonConsumable(purchaseParam: PurchaseParam(productDetails: product!)); }
-
-  static const ch = MethodChannel('bd/native');
-  Future<String> startFloating() async {
-    try {
-      if (await ch.invokeMethod('hasOverlay') != true) {
-        await ch.invokeMethod('askOverlay');
-        return 'Activá "Mostrar sobre otras apps" y volvé a tocar.';
-      }
-      
-      final cfg = jsonEncode({
-        'pool': bros.where((b) => b.power >= 9).map((b) => b.name).toList(),
-        'trophies': {for (final b in bros) b.name: b.trophies},
-        'meta': metaData?['brawlers'] ?? {},
-        'synergies': metaData?['synergies'] ?? {},
-        'counters': metaData?['counters'] ?? {},
-        'voice': legend, 
-      });
-      
-      final ok = await ch.invokeMethod('start', {'cfg': cfg});
-      return ok == true ? 'Listo. Abrí Brawl Stars y tocá BD.' : 'Cancelaste el permiso.';
-    } catch (e) { return 'No disponible: $e'; }
-  }
-}
-
-void main() async {
-  WidgetsFlutterBinding.ensureInitialized();
-  runApp(App(St(await SharedPreferences.getInstance())));
-}
-
-class App extends StatelessWidget {
-  final St st; const App(this.st, {super.key});
+class BrawlDraftApp extends StatelessWidget {
+  const BrawlDraftApp({super.key});
   @override
-  Widget build(BuildContext c) => MaterialApp(
-        title: 'BrawlDraft AI', debugShowCheckedModeBanner: false,
-        theme: ThemeData.dark(useMaterial3: true).copyWith(
-            colorScheme: ColorScheme.fromSeed(seedColor: Colors.purpleAccent, brightness: Brightness.dark)),
-        home: ListenableBuilder(listenable: st, builder: (_, __) => st.tag == null ? Onboarding(st) : Home(st)),
+  Widget build(BuildContext context) => MaterialApp(
+        title: 'BrawlDraft AI',
+        debugShowCheckedModeBanner: false,
+        theme: ThemeData(
+          useMaterial3: true,
+          colorScheme: const ColorScheme.dark(primary: kGold, onPrimary: Color(0xFF3A2B00)),
+          scaffoldBackgroundColor: const Color(0xFF14110B),
+        ),
+        home: const HomePage(),
       );
 }
 
-class Onboarding extends StatelessWidget {
-  final St st; Onboarding(this.st, {super.key}); final ctl = TextEditingController();
+class HomePage extends StatefulWidget {
+  const HomePage({super.key});
   @override
-  Widget build(BuildContext c) => Scaffold(body: SafeArea(child: Padding(padding: const EdgeInsets.all(24),
-        child: Column(mainAxisAlignment: MainAxisAlignment.center, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-          const Text('BrawlDraft AI V2.0', style: TextStyle(fontSize: 26, fontWeight: FontWeight.bold)),
-          const SizedBox(height: 20),
-          TextField(controller: ctl, textCapitalization: TextCapitalization.characters,
-              decoration: const InputDecoration(border: OutlineInputBorder(), hintText: '#YOGPQRPJ9')),
-          const SizedBox(height: 16),
-          ListenableBuilder(listenable: st, builder: (_, __) => Column(children: [
-            FilledButton(onPressed: st.loading ? null : () => st.connect(ctl.text), child: Text(st.loading ? 'Conectando...' : 'Conectar')),
-            if (st.error != null) Padding(padding: const EdgeInsets.only(top: 8), child: Text(st.error!, style: const TextStyle(color: Colors.redAccent))),
-          ])),
-        ]))));
+  State<HomePage> createState() => _HomePageState();
 }
 
-class Home extends StatelessWidget {
-  final St st; const Home(this.st, {super.key});
+class _HomePageState extends State<HomePage> {
+  late SharedPreferences _p;
+  final _tts = FlutterTts();
+  final _tagCtl = TextEditingController(), _keyCtl = TextEditingController();
+  String tag = '', apiKey = '', playerName = '';
+  bool voice = false, busyMeta = false, busyPlayer = false, editing = false;
+  int metaAt = 0;
+  Map<String, dynamic>? meta;
+  List<String> pool = [];
+  Map<String, int> trophies = {};
+
   @override
-  Widget build(BuildContext c) => ListenableBuilder(listenable: st, builder: (_, __) {
-          return Scaffold(
-            appBar: AppBar(
-              title: Text(st.legend ? 'BrawlDraft · LEYENDA' : 'BrawlDraft · FREE'),
-              actions: [
-                IconButton(icon: Icon(st.metaLoading ? Icons.sync : Icons.cloud_done, color: st.metaData != null ? Colors.green : Colors.red), 
-                  onPressed: () => st.loadMeta())
-              ],
-            ),
-            body: ListView(padding: const EdgeInsets.all(16), children: [
-              Text('${st.player?['name'] ?? ''}  ${st.tag}', style: const TextStyle(fontSize: 20, fontWeight: FontWeight.bold)),
-              Text('Copas: ${st.player?['trophies']} · Rango: ${kRanks[st.rank]}'),
-              const SizedBox(height: 20),
-              FilledButton.icon(icon: const Icon(Icons.bubble_chart), label: const Text('Activar botón flotante'),
-                  onPressed: () async { final m = await st.startFloating(); if (c.mounted) ScaffoldMessenger.of(c).showSnackBar(SnackBar(content: Text(m))); }),
-              const SizedBox(height: 10),
-              Text('Estado del Meta: ${st.metaData != null ? "Actualizado ✅" : "No descargado ❌"}', style: TextStyle(color: st.metaData != null ? Colors.green : Colors.red)),
-            ]));
-        });
+  void initState() { super.initState(); _init(); }
+
+  Future<void> _init() async {
+    _p = await SharedPreferences.getInstance();
+    setState(() {
+      tag = _p.getString('tag') ?? '';
+      apiKey = _p.getString('key') ?? '';
+      voice = _p.getBool('voice') ?? false;
+      metaAt = _p.getInt('metaAt') ?? 0;
+      playerName = _p.getString('name') ?? '';
+      pool = _p.getStringList('pool') ?? [];
+      trophies = Map<String, int>.from(jsonDecode(_p.getString('trophies') ?? '{}'));
+      final m = _p.getString('meta'); // caché offline
+      if (m != null) meta = jsonDecode(m) as Map<String, dynamic>;
+      _tagCtl.text = tag; _keyCtl.text = apiKey;
+    });
+    _refreshMeta(silent: true);
+    if (tag.isNotEmpty) _loadPlayer(silent: true);
+  }
+
+  void _toast(String t) { if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(t))); }
+
+  /// Descarga meta.json (icono de nube). Si falla, se usa la copia guardada.
+  Future<void> _refreshMeta({bool silent = false}) async {
+    setState(() => busyMeta = true);
+    try {
+      final r = await http.get(Uri.parse('$kMetaUrl?t=${DateTime.now().millisecondsSinceEpoch}')).timeout(const Duration(seconds: 12));
+      if (r.statusCode != 200) throw Exception('HTTP ${r.statusCode}');
+      final body = utf8.decode(r.bodyBytes);
+      final m = jsonDecode(body) as Map<String, dynamic>;
+      final now = DateTime.now().millisecondsSinceEpoch;
+      await _p.setString('meta', body); await _p.setInt('metaAt', now);
+      if (mounted) setState(() { meta = m; metaAt = now; });
+      if (!silent) _toast('Meta actualizado');
+    } catch (_) {
+      _toast(meta == null ? 'Sin meta: revisá la URL y la conexión' : 'Sin conexión: uso la copia guardada');
+    } finally { if (mounted) setState(() => busyMeta = false); }
+  }
+
+  /// Perfil por la API oficial (vía proxy RoyaleAPI): arma el pool y los trofeos.
+  Future<void> _loadPlayer({bool silent = false}) async {
+    setState(() => busyPlayer = true);
+    try {
+      final t = tag.replaceAll('#', '').toUpperCase().replaceAll('O', '0');
+      final r = await http.get(Uri.parse('$kProxy/players/%23$t'), headers: {'Authorization': 'Bearer $apiKey'}).timeout(const Duration(seconds: 12));
+      if (r.statusCode == 404) throw 'Tag no encontrado';
+      if (r.statusCode == 403) throw 'API key inválida o sin la IP del proxy permitida';
+      if (r.statusCode != 200) throw 'Error ${r.statusCode}';
+      final j = jsonDecode(utf8.decode(r.bodyBytes)) as Map<String, dynamic>;
+      final bs = (j['brawlers'] as List).cast<Map<String, dynamic>>();
+      final names = [for (final b in bs) b['name'].toString().toUpperCase()];
+      final tr = {for (final b in bs) b['name'].toString().toUpperCase(): (b['trophies'] as num).toInt()};
+      await _p.setString('name', j['name'].toString());
+      await _p.setStringList('pool', names);
+      await _p.setString('trophies', jsonEncode(tr));
+      if (mounted) setState(() { playerName = j['name'].toString(); pool = names; trophies = tr; });
+      if (!silent) _toast('Perfil actualizado');
+    } catch (e) { _toast('Perfil: $e'); }
+    finally { if (mounted) setState(() => busyPlayer = false); }
+  }
+
+  Future<void> _saveSetup() async {
+    tag = _tagCtl.text.trim(); apiKey = _keyCtl.text.trim();
+    await _p.setString('tag', tag); await _p.setString('key', apiKey);
+    setState(() => editing = false);
+    _loadPlayer();
+  }
+
+  /// Envía al servicio Android: {"pool", "meta", "trophies", "voice", "name"}
+  Future<void> _startOverlay() async {
+    if (meta == null) { _toast('Primero descargá el meta (icono de nube)'); return; }
+    if (pool.isEmpty) _toast('Tu pool está vacío: el ban no podrá excluir tus brawlers');
+    final payload = jsonEncode({'pool': pool, 'meta': meta, 'trophies': trophies, 'voice': voice, 'name': playerName});
+    try {
+      await _chan.invokeMethod('startOverlay', payload);
+      _toast('Botón BD activo: tocalo sobre el draft');
+    } on PlatformException catch (e) { _toast(e.message ?? 'Error al iniciar'); }
+  }
+
+  Widget _metaChip() {
+    final h = metaAt == 0 ? 99999 : DateTime.now().difference(DateTime.fromMillisecondsSinceEpoch(metaAt)).inHours;
+    final c = h < 24 ? Colors.green : h < 72 ? Colors.amber : Colors.red;
+    final t = metaAt == 0 ? 'Meta sin descargar' : h < 24 ? 'Meta actualizado hoy' : h < 72 ? 'Meta de hace ${h ~/ 24} días' : 'Meta desactualizado';
+    return Chip(label: Text(t, style: const TextStyle(color: Colors.black)), backgroundColor: c);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final needSetup = tag.isEmpty || editing;
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('BrawlDraft AI'),
+        actions: [
+          busyMeta
+              ? const Padding(padding: EdgeInsets.all(14), child: SizedBox(width: 24, height: 24, child: CircularProgressIndicator(strokeWidth: 2)))
+              : IconButton(tooltip: 'Recargar meta', icon: const Icon(Icons.cloud_download), onPressed: _refreshMeta),
+          IconButton(tooltip: 'Tag y API key', icon: const Icon(Icons.settings), onPressed: () => setState(() => editing = true)),
+        ],
+      ),
+      body: ListView(padding: const EdgeInsets.all(16), children: [
+        if (needSetup) ...[
+          const Text('Tu perfil', style: TextStyle(fontSize: 20, color: kGold)),
+          const SizedBox(height: 8),
+          TextField(controller: _tagCtl, decoration: const InputDecoration(labelText: 'Player Tag (#ABC123)', border: OutlineInputBorder())),
+          const SizedBox(height: 8),
+          TextField(controller: _keyCtl, decoration: const InputDecoration(labelText: 'API key de developer.brawlstars.com', border: OutlineInputBorder())),
+          const SizedBox(height: 8),
+          FilledButton(onPressed: _saveSetup, child: const Text('Guardar y cargar perfil')),
+        ] else ...[
+          Card(child: ListTile(
+            title: Text(playerName.isEmpty ? tag : playerName, style: const TextStyle(fontSize: 20)),
+            subtitle: Text('$tag • ${pool.length} brawlers'),
+            trailing: busyPlayer ? const CircularProgressIndicator() : IconButton(icon: const Icon(Icons.refresh), onPressed: _loadPlayer),
+          )),
+          const SizedBox(height: 8),
+          Align(alignment: Alignment.centerLeft, child: _metaChip()),
+          SwitchListTile(title: const Text('Voz (TTS)'), value: voice, onChanged: (v) { setState(() => voice = v); _p.setBool('voice', v); }),
+          TextButton.icon(
+            onPressed: () async { await _tts.setLanguage('es-AR'); await _tts.speak('Equipo Azul, tu turno. Pica a Bo. Banea a Mortis.'); },
+            icon: const Icon(Icons.volume_up), label: const Text('Probar voz')),
+          const SizedBox(height: 8),
+          SizedBox(height: 56, child: FilledButton(onPressed: _startOverlay, child: const Text('Activar botón flotante'))),
+          const SizedBox(height: 8),
+          OutlinedButton(onPressed: () => _chan.invokeMethod('stopOverlay'), child: const Text('Desactivar botón flotante')),
+        ],
+      ]),
+    );
+  }
 }
