@@ -1,57 +1,120 @@
 name: Build APK
 on:
-  workflow_dispatch:
   push:
     branches: [main]
-
+  workflow_dispatch:
 permissions:
   contents: write
-
 jobs:
-  apk:
+  build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-java@v4
-        with: { distribution: temurin, java-version: '17' }
+        with:
+          distribution: temurin
+          java-version: '17'
+
       - uses: subosito/flutter-action@v2
-        with: { channel: stable, cache: true }
-      
-      - name: Generar proyecto Android
+        with:
+          channel: stable
+          cache: true
+
+      - name: Generar proyecto Android (com.tuempresa.brawldraft_ai)
         run: |
-          cp lib/main.dart /tmp/main.dart && cp pubspec.yaml /tmp/pubspec.yaml
+          cp pubspec.yaml /tmp/pubspec.yaml
+          cp lib/main.dart /tmp/main.dart
           flutter create --org com.tuempresa --project-name brawldraft_ai --platforms=android .
-          cp /tmp/main.dart lib/main.dart && cp /tmp/pubspec.yaml pubspec.yaml
-          sed -i 's|distributionUrl=.*|distributionUrl=https\\://services.gradle.org/distributions/gradle-9.5.0-bin.zip|' android/gradle/wrapper/gradle-wrapper.properties
-      
-      - name: Parchar nativo, manifest y gradle
+          cp /tmp/pubspec.yaml pubspec.yaml
+          cp /tmp/main.dart lib/main.dart
+
+      - name: Copiar codigo nativo de native/ a Android
         run: |
-          D=$(dirname $(find android -name MainActivity.kt | head -1))
+          D=android/app/src/main/kotlin/com/tuempresa/brawldraft_ai
+          mkdir -p "$D"
           cp native/*.kt "$D/"
-          python3 - <<'PY'
-          p='android/app/src/main/AndroidManifest.xml'
-          s=open(p).read()
-          perms=''.join('<uses-permission android:name="android.permission.%s"/>\n    '%x for x in ['INTERNET','SYSTEM_ALERT_WINDOW','FOREGROUND_SERVICE','FOREGROUND_SERVICE_MEDIA_PROJECTION','POST_NOTIFICATIONS'])
-          s=s.replace('<application',perms+'<application',1)
-          s=s.replace('</application>','<service android:name=".OverlayService" android:foregroundServiceType="mediaProjection" android:exported="false"/>\n    </application>',1)
-          open(p,'w').write(s)
-          PY
-          sed -i 's/minSdk = flutter.minSdkVersion/minSdk = 23/; s/minSdkVersion flutter.minSdkVersion/minSdkVersion 23/' android/app/build.gradle* || true
+
+      - name: Forzar Gradle 9.5.0 y AGP 9.3.1
+        run: |
+          sed -i 's#^distributionUrl=.*#distributionUrl=https\\://services.gradle.org/distributions/gradle-9.5.0-bin.zip#' android/gradle/wrapper/gradle-wrapper.properties
+          for f in android/settings.gradle.kts android/settings.gradle; do
+            if [ -f "$f" ]; then
+              sed -i -E 's/(com\.android\.application"[^"]*version[[:space:]]*")[^"]+/\19.3.1/' "$f"
+            fi
+          done
+          grep distributionUrl android/gradle/wrapper/gradle-wrapper.properties
+          grep -n "com.android.application" android/settings.gradle* || true
+
+      - name: Dependencia ML Kit 16.0.1, minSdk 26 y Lint desactivado
+        run: |
           if [ -f android/app/build.gradle.kts ]; then
-            printf '\nandroid {\n    lint {\n        abortOnError = false\n        checkReleaseBuilds = false\n    }\n}\ndependencies {\n    implementation("com.google.mlkit:text-recognition:16.0.0")\n}\n' >> android/app/build.gradle.kts
+            cat >> android/app/build.gradle.kts <<'EOT'
+
+          dependencies {
+              implementation("com.google.mlkit:text-recognition:16.0.1")
+          }
+
+          android {
+              defaultConfig {
+                  minSdk = 26
+              }
+              lint {
+                  abortOnError = false
+                  checkReleaseBuilds = false
+              }
+          }
+          EOT
           else
-            printf '\nandroid {\n    lintOptions {\n        abortOnError false\n        checkReleaseBuilds false\n    }\n}\ndependencies {\n    implementation "com.google.mlkit:text-recognition:16.0.0"\n}\n' >> android/app/build.gradle
+            cat >> android/app/build.gradle <<'EOT'
+
+          dependencies {
+              implementation 'com.google.mlkit:text-recognition:16.0.1'
+          }
+
+          android {
+              defaultConfig {
+                  minSdkVersion 26
+              }
+              lint {
+                  abortOnError false
+                  checkReleaseBuilds false
+              }
+          }
+          EOT
           fi
-          
+          mkdir -p ~/.gradle/init.d
+          cat > ~/.gradle/init.d/no-lint.gradle <<'EOT'
+          allprojects { tasks.configureEach { t -> if (t.name.startsWith('lint')) t.enabled = false } }
+          EOT
+
+      - name: Modificar AndroidManifest (permisos y servicio)
+        run: |
+          python3 - <<'PY'
+          p = 'android/app/src/main/AndroidManifest.xml'
+          s = open(p, encoding='utf-8').read()
+          perms = [
+              'android.permission.INTERNET',
+              'android.permission.SYSTEM_ALERT_WINDOW',
+              'android.permission.FOREGROUND_SERVICE',
+              'android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION',
+              'android.permission.POST_NOTIFICATIONS',
+          ]
+          add = ''.join('    <uses-permission android:name="%s"/>\n' % x for x in perms if x not in s)
+          s = s.replace('<application', add + '    <application', 1)
+          svc = '        <service android:name="com.tuempresa.brawldraft_ai.OverlayService" android:exported="false" android:foregroundServiceType="mediaProjection"/>\n    </application>'
+          s = s.replace('</application>', svc, 1)
+          open(p, 'w', encoding='utf-8').write(s)
+          print(s)
+          PY
+
       - run: flutter pub get
-      - name: Compilar
-        run: flutter build apk --release --dart-define=BS_API_KEY=${{ secrets.BS_API_KEY }} --dart-define=BS_API_BASE=${{ secrets.BS_API_BASE || 'https://api.brawlstars.com/v1' }}
-      
+
+      - run: flutter build apk --release
+
       - name: Crear Release con el APK
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v2.0.${{ github.run_number }}
-          name: BrawlDraft AI v2.0.${{ github.run_number }}
+          tag_name: v${{ github.run_number }}
+          name: BrawlDraft AI v${{ github.run_number }}
           files: build/app/outputs/flutter-apk/app-release.apk
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
