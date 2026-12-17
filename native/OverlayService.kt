@@ -29,11 +29,12 @@ import java.util.Locale
 class OverlayService : Service() {
     companion object {
         @Volatile var payload: String = "{}"
-        const val MAX_SHOTS = 25
-        const val INTERVAL = 800L
+        const val MAX_SHOTS = 40
+        const val INTERVAL = 700L
         const val PURPLE = 0xFF7E57C2.toInt()
         const val RED = 0xFFE53935.toInt()
         const val GOLD = 0xFFF5C542.toInt()
+        const val MIN_POWER = 9
     }
 
     private lateinit var wm: WindowManager
@@ -53,44 +54,50 @@ class OverlayService : Service() {
     private var shots = 0
     private var lastKey = ""
 
-    private var pool = setOf<String>()
-    private var trophies = mapOf<String, Int>()
-    private var voice = false
+    private val ownedAll = HashSet<String>()
+    private val eligiblePool = HashSet<String>()
+    private val display = HashMap<String, String>()
+    private val globalWr = HashMap<String, Double>()
     private val modeWr = HashMap<String, Map<String, Double>>()
     private val mapWr = HashMap<String, Pair<String, Map<String, Double>>>()
+    private val mapMode = HashMap<String, String>()
     private val syn = HashMap<String, Map<String, Double>>()
     private val cnt = HashMap<String, Map<String, Double>>()
-    private val display = HashMap<String, String>()
-    private var allNames = listOf<String>()
+    private val roles = HashMap<String, String>()
+    private val trophies = HashMap<String, Int>()
+    private var allKeys = listOf<String>()
+
+    private var voice = false
+    private var myName = ""
     private var tts: TextToSpeech? = null
     private var ttsReady = false
-    private var myName = ""
 
-    // Quita tildes, pasa a mayúsculas y limpia espacios
-    private fun norm(s: String) = Normalizer.normalize(s, Normalizer.Form.NFD)
-        .replace(Regex("\\p{M}"), "").uppercase().trim()
+    private fun normKey(s: String): String {
+        val noAcc = Normalizer.normalize(s, Normalizer.Form.NFD).replace(Regex("\\p{M}"), "")
+        return noAcc.uppercase().replace(Regex("[^A-Z0-9]+"), "_").trim('_')
+    }
+
+    private fun normText(s: String): String =
+        Normalizer.normalize(s, Normalizer.Form.NFD).replace(Regex("\\p{M}"), "").uppercase().trim()
 
     override fun onBind(i: Intent?): IBinder? = null
 
     override fun onStartCommand(i: Intent?, f: Int, id: Int): Int {
-        if (i == null || i.action == "STOP") {
-            stopSelf()
-            return START_NOT_STICKY
-        }
+        if (i == null || i.action == "STOP") { stopSelf(); return START_NOT_STICKY }
 
-        getSystemService(NotificationManager::class.java)
-            .createNotificationChannel(
-                NotificationChannel("bd", "BrawlDraft", NotificationManager.IMPORTANCE_LOW)
-            )
+        getSystemService(NotificationManager::class.java).createNotificationChannel(
+            NotificationChannel("bd", "BrawlDraft", NotificationManager.IMPORTANCE_LOW)
+        )
         startForeground(
             1,
             Notification.Builder(this, "bd")
-                .setContentTitle("BrawlDraft AI activo")
+                .setContentTitle("BrawlDraft AI")
                 .setSmallIcon(android.R.drawable.ic_menu_view).build(),
             ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
         )
 
         loadPayload()
+
         @Suppress("DEPRECATION") val data = i.getParcelableExtra<Intent>("data")!!
         proj = getSystemService(MediaProjectionManager::class.java)
             .getMediaProjection(i.getIntExtra("code", 0), data)
@@ -123,50 +130,112 @@ class OverlayService : Service() {
         val p = JSONObject(payload)
         val meta = p.optJSONObject("meta") ?: JSONObject()
 
-        pool = p.optJSONArray("pool")?.let { a ->
-            (0 until a.length()).map { norm(a.getString(it)) }.toSet()
-        } ?: emptySet()
-
-        trophies = p.optJSONObject("trophies")?.let { o ->
-            o.keys().asSequence().associate { norm(it) to o.getInt(it) }
-        } ?: emptyMap()
-
+        myName = normText(p.optString("name"))
         voice = p.optBoolean("voice")
-        myName = norm(p.optString("name"))
 
-        val reserved = setOf("mapas", "roles", "synergies", "counters")
-
-        for (k in meta.keys()) {
-            if (k in reserved || k.startsWith("_")) continue
-            val o = meta.optJSONObject(k) ?: continue
-            modeWr[norm(k)] = o.keys().asSequence().associate { b ->
-                display[norm(b)] = b
-                norm(b) to o.getJSONObject(b).optDouble("wr_global", 50.0)
+        // Pool: SOLO brawlers que la app obtuvo de tu cuenta
+        val poolArr = p.optJSONArray("pool")
+        if (poolArr != null) {
+            for (i in 0 until poolArr.length()) {
+                val item = poolArr.opt(i)
+                if (item is JSONObject) {
+                    val n = normKey(item.optString("n"))
+                    if (n.isNotEmpty()) {
+                        ownedAll.add(n)
+                        val power = item.optInt("p", 11)
+                        if (power >= MIN_POWER) eligiblePool.add(n)
+                        trophies[n] = item.optInt("t", 0)
+                        display[n] = item.optString("n")
+                    }
+                } else if (item is String) {
+                    val n = normKey(item)
+                    if (n.isNotEmpty()) {
+                        ownedAll.add(n)
+                        eligiblePool.add(n)
+                        display[n] = item
+                    }
+                }
             }
         }
 
-        meta.optJSONObject("mapas")?.let { m ->
-            for (mn in m.keys()) {
-                val o = m.getJSONObject(mn)
-                val w = o.optJSONObject("wr") ?: JSONObject()
-                mapWr[norm(mn)] = norm(o.optString("modo")) to w.keys().asSequence()
-                    .associate { b -> norm(b) to w.getDouble(b) }
+        p.optJSONObject("trophies")?.let { o ->
+            for (k in o.keys()) trophies[normKey(k)] = o.optInt(k, 0)
+        }
+
+        // Cargar mapas->modo ANTES de brawlers
+        meta.optJSONObject("maps")?.let { ms ->
+            for (mk in ms.keys()) {
+                val o = ms.getJSONObject(mk)
+                mapMode[normText(mk)] = normText(o.optString("mode"))
             }
+        }
+
+        // Formato nuevo: brawlers.{wr_global, wr_modes, wr_maps}
+        val bm = meta.optJSONObject("brawlers")
+        if (bm != null) {
+            for (bk in bm.keys()) {
+                val k = normKey(bk)
+                if (display[k] == null) display[k] = bk
+                val o = bm.optJSONObject(bk) ?: continue
+                globalWr[k] = o.optDouble("wr_global", 50.0)
+
+                o.optJSONObject("wr_modes")?.let { mm ->
+                    for (mk in mm.keys()) {
+                        val modeKey = normText(mk)
+                        val cur = modeWr[modeKey]?.toMutableMap() ?: HashMap()
+                        cur[k] = mm.optDouble(mk, 50.0)
+                        modeWr[modeKey] = cur
+                    }
+                }
+
+                o.optJSONObject("wr_maps")?.let { mp ->
+                    for (mk in mp.keys()) {
+                        val mapKey = normText(mk)
+                        val mode = mapMode[mapKey] ?: ""
+                        val cur = mapWr[mapKey]?.second?.toMutableMap() ?: HashMap()
+                        cur[k] = mp.optDouble(mk, 50.0)
+                        mapWr[mapKey] = mode to cur
+                    }
+                }
+            }
+        } else {
+            // Compatibilidad formato viejo (sin promediar entre modos)
+            val reserved = setOf("MAPAS", "ROLES", "SYNERGIES", "COUNTERS")
+            for (k in meta.keys()) {
+                val nk = normText(k)
+                if (nk in reserved || nk.startsWith("_")) continue
+                val o = meta.optJSONObject(k) ?: continue
+                val map = HashMap<String, Double>()
+                for (b in o.keys()) {
+                    val bk = normKey(b)
+                    if (display[bk] == null) display[bk] = b
+                    val wr = o.getJSONObject(b).optDouble("wr_global", 50.0)
+                    map[bk] = wr
+                    val prev = globalWr[bk]
+                    globalWr[bk] = if (prev == null) wr else (prev + wr) / 2.0
+                }
+                modeWr[nk] = map
+            }
+        }
+
+        meta.optJSONObject("roles")?.let { r ->
+            for (k in r.keys()) roles[normKey(k)] = r.optString(k)
         }
 
         fun nested(key: String, into: HashMap<String, Map<String, Double>>) =
             meta.optJSONObject(key)?.let { o ->
                 for (a in o.keys()) {
                     val x = o.getJSONObject(a)
-                    into[norm(a)] = x.keys().asSequence().associate { b ->
-                        norm(b) to x.getDouble(b)
-                    }
+                    val inner = HashMap<String, Double>()
+                    for (b in x.keys()) inner[normKey(b)] = x.optDouble(b, 0.0)
+                    into[normKey(a)] = inner
                 }
             }
 
         nested("synergies", syn)
         nested("counters", cnt)
-        allNames = display.keys.toList()
+
+        allKeys = display.keys.toList().ifEmpty { ownedAll.toList() }
     }
 
     private fun circle(c: Int) = GradientDrawable().apply {
@@ -182,12 +251,9 @@ class OverlayService : Service() {
             textSize = 16f
             setTypeface(null, Typeface.BOLD)
             background = circle(PURPLE)
-            setOnClickListener {
-                if (scanning) stopScan("Escáner detenido") else startScan()
-            }
+            setOnClickListener { if (scanning) stopScan("Escáner detenido") else startScan() }
             setOnLongClickListener { stopSelf(); true }
         }
-
         wm.addView(btn, LP(
             150, 150,
             LP.TYPE_APPLICATION_OVERLAY,
@@ -205,6 +271,7 @@ class OverlayService : Service() {
         shots = 0
         lastKey = ""
         btn?.background = circle(RED)
+        hideCardNow()
         h.removeCallbacks(hideRunnable)
         h.removeCallbacks(tick)
         h.post(tick)
@@ -218,13 +285,13 @@ class OverlayService : Service() {
         h.postDelayed(hideRunnable, 6000)
     }
 
-    private val hideRunnable = Runnable { hideCard() }
+    private val hideRunnable = Runnable { hideCardNow() }
 
     private val tick = object : Runnable {
         override fun run() {
             if (!scanning) return
             if (shots >= MAX_SHOTS) {
-                stopScan("Escáner en pausa (25 capturas). Tocá BD para reanudar")
+                stopScan("Escáner en pausa (40 capturas). Tocá BD para reanudar")
                 return
             }
             if (!busy) grab()
@@ -233,238 +300,243 @@ class OverlayService : Service() {
     }
 
     private fun grab() {
-        val dm = DisplayMetrics()
-        @Suppress("DEPRECATION") wm.defaultDisplay.getRealMetrics(dm)
-
-        if (dm.widthPixels != sw || dm.heightPixels != sh) {
-            sw = dm.widthPixels
-            sh = dm.heightPixels
-            reader?.close()
-            reader = ImageReader.newInstance(sw, sh, PixelFormat.RGBA_8888, 2)
-            vd?.resize(sw, sh, dm.densityDpi)
-            vd?.surface = reader!!.surface
-            return
-        }
-
-        val img = reader?.acquireLatestImage() ?: return
-        val bmp: Bitmap
-
-        try {
-            val p = img.planes[0]
-            val full = Bitmap.createBitmap(p.rowStride / p.pixelStride, img.height, Bitmap.Config.ARGB_8888)
-            full.copyPixelsFromBuffer(p.buffer)
-            bmp = if (full.width != sw)
-                Bitmap.createBitmap(full, 0, 0, sw, img.height).also { full.recycle() }
-            else full
-        } catch (e: Exception) {
-            debug("error de captura: ${e.message}")
-            return
-        } finally {
-            img.close()
-        }
-
-        shots++
+        if (busy) return
         busy = true
-        ocr.process(InputImage.fromBitmap(bmp, 0))
-            .addOnSuccessListener { analyze(it) }
-            .addOnFailureListener { debug("OCR falló: ${it.message}") }
-            .addOnCompleteListener {
+
+        // Ocultar overlay para que el OCR no se lea a sí mismo
+        val btnWas = btn?.visibility
+        val cardWas = card?.visibility
+        btn?.visibility = android.view.View.INVISIBLE
+        card?.visibility = android.view.View.INVISIBLE
+
+        h.postDelayed({
+            var img: android.media.Image? = null
+            try {
+                img = reader?.acquireLatestImage()
+                if (img == null) {
+                    busy = false
+                    restoreOverlay(btnWas, cardWas)
+                    return@postDelayed
+                }
+                val bmp: Bitmap
+                try {
+                    val p = img.planes[0]
+                    val full = Bitmap.createBitmap(p.rowStride / p.pixelStride, img.height, Bitmap.Config.ARGB_8888)
+                    full.copyPixelsFromBuffer(p.buffer)
+                    bmp = if (full.width != sw)
+                        Bitmap.createBitmap(full, 0, 0, sw, img.height).also { full.recycle() }
+                    else full
+                } catch (e: Exception) {
+                    debug("error captura: ${e.message}")
+                    busy = false
+                    restoreOverlay(btnWas, cardWas)
+                    return@postDelayed
+                } finally {
+                    img?.close()
+                }
+
+                shots++
+                ocr.process(InputImage.fromBitmap(bmp, 0))
+                    .addOnSuccessListener { analyze(it) }
+                    .addOnFailureListener { debug("OCR falló: ${it.message}") }
+                    .addOnCompleteListener {
+                        busy = false
+                        bmp.recycle()
+                        restoreOverlay(btnWas, cardWas)
+                    }
+            } catch (e: Exception) {
                 busy = false
-                bmp.recycle()
+                restoreOverlay(btnWas, cardWas)
             }
+        }, 80)
     }
 
-    private fun lev(a: String, b: String): Int {
-        val d = IntArray(b.length + 1) { it }
-        for (i in 1..a.length) {
-            var prev = d[0]
-            d[0] = i
-            for (j in 1..b.length) {
-                val temp = d[j]
-                d[j] = minOf(
-                    d[j] + 1,
-                    d[j - 1] + 1,
-                    prev + if (a[i - 1] == b[j - 1]) 0 else 1
-                )
-                prev = temp
-            }
-        }
-        return d[b.length]
+    private fun restoreOverlay(btnWas: Int?, cardWas: Int?) {
+        btn?.visibility = btnWas ?: android.view.View.VISIBLE
+        card?.visibility = cardWas ?: android.view.View.VISIBLE
     }
 
-    // Detecta el modo tanto en español como en inglés
+    private fun wrStrict(key: String, mapKey: String?, mode: String?): Double {
+        if (mapKey != null) mapWr[mapKey]?.second?.get(key)?.let { return it }
+        if (mode != null) modeWr[mode]?.get(key)?.let { return it }
+        globalWr[key]?.let { return it }
+        return 50.0
+    }
+
+    private fun wrSource(key: String, mapKey: String?, mode: String?): String {
+        if (mapKey != null && mapWr[mapKey]?.second?.containsKey(key) == true) return "mapa"
+        if (mode != null && modeWr[mode]?.containsKey(key) == true) return "modo"
+        if (globalWr.containsKey(key)) return "global"
+        return "neutral"
+    }
+
     private fun detectMode(up: String): String? {
         val aliases = mapOf(
             "GEM GRAB" to listOf("GEM GRAB", "ATRAPAGEMAS", "GEMAS"),
-            "BRAWL BALL" to listOf("BRAWL BALL", "BALON BRAWL", "BALOMPIE", "BALON"),
+            "BRAWL BALL" to listOf("BRAWL BALL", "BALON BRAWL", "BALON"),
             "HEIST" to listOf("HEIST", "ATRACO"),
             "BOUNTY" to listOf("BOUNTY", "CAZA ESTELAR", "CAZARRECOMPENSAS"),
             "HOT ZONE" to listOf("HOT ZONE", "ZONA RESTRINGIDA", "ZONA ESTRATEGICA"),
             "KNOCKOUT" to listOf("KNOCKOUT", "NOQUEO")
         )
-
         for ((canonical, words) in aliases) {
             if (words.any { up.contains(it) }) {
-                modeWr.keys.firstOrNull { it == canonical || it.contains(canonical) }?.let { return it }
-                return canonical
+                return modeWr.keys.firstOrNull { it == canonical || it.contains(canonical) } ?: canonical
             }
         }
-
         return modeWr.keys.firstOrNull { up.contains(it) }
     }
 
-    // Detecta si es fase de ban o pick en ES/EN
-    private fun isBanText(up: String): Boolean {
-        val words = listOf("BLOQUEAR", "BANEAR", "BAN A", "TO BAN", "BANNING", "BAN ")
-        return words.any { up.contains(it) }
+    private fun roleNeed(key: String, allies: Set<String>): Double {
+        if (allies.isEmpty()) return 0.5
+        val myRole = roles[key] ?: return 0.5
+        val allyRoles = allies.mapNotNull { roles[it] }
+        return if (myRole !in allyRoles) 1.0 else 0.35
     }
 
-    private fun isPickText(up: String): Boolean {
-        val words = listOf("ELEGIR", "SELECCIONA", "PRESELECCIONAR", "PICK A", "TO PICK", "SELECT A", "CHOOSE")
-        return words.any { up.contains(it) }
+    private fun pickScore(
+        key: String,
+        mapKey: String?,
+        mode: String?,
+        allies: Set<String>,
+        enemies: Set<String>
+    ): Double {
+        val wr = wrStrict(key, mapKey, mode)
+        val wrNorm = ((wr - 45.0) / 20.0).coerceIn(0.0, 1.5)
+        val sy = if (allies.isEmpty()) 0.5 else allies.map { a ->
+            syn[key]?.get(a) ?: syn[a]?.get(key) ?: 0.5
+        }.average()
+        val co = if (enemies.isEmpty()) 0.5 else enemies.map { e ->
+            cnt[key]?.get(e) ?: 0.5
+        }.average()
+        val rn = roleNeed(key, allies)
+        val tr = (minOf(trophies[key] ?: 0, 1000) / 1000.0)
+        return 0.34 * wrNorm + 0.20 * sy + 0.18 * co + 0.18 * rn + 0.10 * tr
     }
 
     private fun analyze(t: Text) {
-        // Ignora la esquina superior derecha donde está nuestra propia tarjeta
-        val lines = t.textBlocks.flatMap { it.lines }.filter { l ->
-            val bb = l.boundingBox
-            bb == null || !(bb.centerX() > sw * 0.62 && bb.centerY() < sh * 0.25)
-        }
+        val raw = t.textBlocks.flatMap { it.lines }.joinToString(" ") { it.text }
+        val up = normText(raw)
 
-        val raw = lines.joinToString(" ") { it.text }
-        val up = norm(raw)
-
-        val banPhase = isBanText(up)
-        val pickPhase = isPickText(up)
-        val turnHeader = up.contains("TURNO DE") || up.contains("YOUR TURN") ||
-                up.contains("ES TU TURNO") || up.contains("TU TURNO")
+        val isBan = up.contains("BLOQUEAR") || up.contains("BANEAR") || up.contains("TO BAN")
+        val isPick = up.contains("TE TOCA ELEGIR") || up.contains("ELEGIR") ||
+                up.contains("YOUR TURN") || up.contains("PICK A")
+        val turnHeader = up.contains("TURNO DE") || up.contains("TE TOCA")
 
         val mode = detectMode(up)
         val mapKey = mapWr.keys.firstOrNull { up.contains(it) }
 
-        // Consideramos que estamos en draft si hay palabras de ban/pick/turno o modo detectado
-        val inDraft = banPhase || pickPhase || turnHeader || mode != null
+        val inDraft = isBan || isPick || turnHeader ||
+                up.contains("PRESELECCIONAR") || up.contains("BLOQUEADO") ||
+                mode != null || mapKey != null
 
-        // Auto-stop SOLO si claramente arrancó la partida/carga y NO estamos en draft
-        val loadingWords = up.contains("CARGANDO") || up.contains("LOADING") ||
+        val loading = up.contains("CARGANDO") || up.contains("LOADING") ||
                 up.contains("PREPARATE") || up.contains("GET READY")
-        if (!inDraft && loadingWords) {
+
+        if (!inDraft && loading) {
             stopScan("Partida en curso: escáner en pausa")
             return
         }
 
-        // Si hay "VS" pero no hay ningún indicio de draft ni modo/mapa, probablemente es pantalla de carga
-        if (!inDraft && Regex("\\bVS\\b").containsMatchIn(up) && raw.length < 40) {
-            stopScan("Partida en curso: escáner en pausa")
-            return
-        }
+        // Turno de otro
+        val turnRegex = Regex("TURNO DE (.+?) DE (BLOQUEAR|ELEGIR|BAN|PICK)")
+        val tm = turnRegex.find(up)
+        val turnName = tm?.groupValues?.get(1)?.trim()
 
-        // Intento de detectar nombre en "TURNO DE <NOMBRE> DE ..."
-        val turnRegex = Regex("TURNO DE\\s+(.+?)\\s+DE\\s+([A-Z]+)")
-        val turnMatch = turnRegex.find(up)
-        val turnName = turnMatch?.groupValues?.get(1)?.trim()
-
-        // Si detectamos claramente el turno de otro jugador (no es "BLOQUEAR"/"ELEGIR"), esperamos
         if (turnName != null && myName.isNotEmpty()) {
-            val isActionWord = turnName.contains("BLOQUEAR") || turnName.contains("ELEGIR") ||
-                    turnName.contains("BAN") || turnName.contains("PICK")
-            if (!isActionWord && turnName != myName && !turnName.contains(myName) && lev(turnName, myName) > 2) {
-                val ctx = listOfNotNull(
-                    mapKey?.let { "Mapa ${display[it] ?: it}" },
-                    mode?.let { "Modo $it" }
-                ).joinToString(" • ")
-                showCard("⏳ Turno de ${turnName.lowercase()}", "Esperando tu turno • $ctx")
+            val isAction = turnName.contains("BLOQUEAR") || turnName.contains("ELEGIR")
+            if (!isAction && turnName != myName && !turnName.contains(myName)) {
+                showCard("⏳ Turno de ${turnName.lowercase()}", "Esperando tu turno")
                 return
             }
         }
 
-        // Si no hay suficiente info y no es draft, mostrar debug
         if (!inDraft && up.length < 15) {
             debug(raw)
             return
         }
 
-        val ban = banPhase || (!pickPhase && turnMatch != null && !turnMatch.groupValues[2].contains("ELEGIR") && !turnMatch.groupValues[2].contains("PICK"))
+        val allies = emptySet<String>()
+        val enemies = emptySet<String>()
+        val taken = emptySet<String>()
 
-        val finalMode = mode ?: mapKey?.let { mapWr[it]!!.first } ?: "GEM GRAB"
-
-        val ctx = listOfNotNull(
-            mapKey?.let { "Mapa ${display[it] ?: it}" },
-            "Modo $finalMode"
-        ).joinToString(" • ")
-
-        val allies = emptyList<String>()
-        val enemies = emptyList<String>()
-        val taken = (allies + enemies).toSet()
-
-        fun wrOf(n: String): Double? {
-            return mapKey?.let { mapWr[it]!!.second[n] }
-                ?: modeWr[finalMode]?.get(n)
-                ?: modeWr.values.mapNotNull { it[n] }.average().takeIf { !it.isNaN() }
+        val ctx = buildString {
+            if (mapKey != null) append("Mapa ${display[mapKey] ?: mapKey}")
+            if (mode != null) {
+                if (isNotEmpty()) append(" • ")
+                append("Modo $mode")
+            }
+            if (isEmpty()) append("Draft")
         }
 
-        val title: String
-        var sub = ctx
+        if (isBan) {
+            val candidates = allKeys.filter { it !in taken }
+            if (candidates.isEmpty()) { debug("Sin candidatos a ban"); return }
 
-        if (ban) {
-            // BAN: brawler con mayor WR que NO esté en tu pool
-            val best = allNames
-                .filter { it !in pool && it !in taken }
-                .mapNotNull { n -> wrOf(n)?.let { n to it } }
-                .maxByOrNull { it.second }
+            val myBestPick = eligiblePool.filter { it !in taken }
+                .maxByOrNull { pickScore(it, mapKey, mode, allies, enemies) }
 
-            if (best == null) {
-                debug(raw)
+            val bestBan = candidates
+                .filter { it != myBestPick }
+                .maxByOrNull { n ->
+                    val wr = wrStrict(n, mapKey, mode)
+                    val wrN = ((wr - 45.0) / 20.0).coerceIn(0.0, 1.5)
+                    val countersMyBest = if (myBestPick != null) (cnt[n]?.get(myBestPick) ?: 0.0) else 0.0
+                    wrN + 0.30 * countersMyBest
+                } ?: return
+
+            val wr = wrStrict(bestBan, mapKey, mode)
+            val src = wrSource(bestBan, mapKey, mode)
+            val extra = buildString {
+                if (myBestPick != null && (cnt[bestBan]?.get(myBestPick) ?: 0.0) > 0.6)
+                    append(" • Counter a ${display[myBestPick] ?: myBestPick}")
+            }
+            val title = "🚫 BANEA: ${display[bestBan] ?: bestBan}"
+            val sub = "WR $src ${"%.1f".format(wr)}% • $ctx$extra"
+
+            val key = title + "|" + ctx
+            if (key == lastKey) return
+            lastKey = key
+            showCard(title, sub)
+            speak(title)
+        } else if (isPick) {
+            val candidates = eligiblePool.filter { it !in taken }
+            if (candidates.isEmpty()) {
+                showCard("⚠ Sin brawlers disponibles", "Revisá tu perfil (power >= $MIN_POWER)")
                 return
             }
 
-            title = "🚫 BANEA: ${display[best.first] ?: best.first}"
-            sub = "WR ${"%.1f".format(best.second)}% • $ctx"
-        } else {
-            // PICK: mejor brawler de tu pool según sinergia + WR + counters
-            fun score(b: String): Double {
-                val w = ((wrOf(b) ?: 50.0) - 45) / 20
-                val s = if (allies.isEmpty()) .5 else allies.map { a ->
-                    syn[b]?.get(a) ?: syn[a]?.get(b) ?: .5
-                }.average()
-                val c = if (enemies.isEmpty()) .5 else enemies.map { e ->
-                    cnt[b]?.get(e) ?: .5
-                }.average()
-                return .35 * s + .40 * w + .20 * c +
-                        .05 * (minOf(trophies[b] ?: 0, 1000) / 1000.0)
-            }
-
-            val best = pool.filter { it !in taken }.maxByOrNull { score(it) }
-            if (best == null) {
-                showCard("⚠ Pool vacío", "Abrí la app y cargá tu perfil")
-                return
-            }
+            val best = candidates.maxByOrNull { pickScore(it, mapKey, mode, allies, enemies) } ?: return
+            val wr = wrStrict(best, mapKey, mode)
+            val src = wrSource(best, mapKey, mode)
 
             val why = mutableListOf<String>()
-            wrOf(best)?.let { why.add("WR ${"%.1f".format(it)}%") }
-            allies.firstOrNull { (syn[best]?.get(it) ?: syn[it]?.get(best) ?: 0.0) > .6 }
+            why.add("WR $src ${"%.1f".format(wr)}%")
+            allies.firstOrNull { (syn[best]?.get(it) ?: syn[it]?.get(best) ?: 0.0) > 0.6 }
                 ?.let { why.add("sinergia con ${display[it] ?: it}") }
-            enemies.firstOrNull { (cnt[best]?.get(it) ?: 0.0) > .6 }
+            enemies.firstOrNull { (cnt[best]?.get(it) ?: 0.0) > 0.6 }
                 ?.let { why.add("counter a ${display[it] ?: it}") }
+            if (allies.isEmpty() && enemies.isEmpty()) why.add("sin visión de picks")
 
-            title = "✅ ELIGE: ${display[best] ?: best.lowercase().replaceFirstChar { it.uppercase() }}"
-            sub = (why + ctx).filter { it.isNotBlank() }.joinToString(" • ")
+            val title = "✅ ELIGE: ${display[best] ?: best}"
+            val sub = (why + ctx).joinToString(" • ")
+
+            val key = title + "|" + ctx
+            if (key == lastKey) return
+            lastKey = key
+            showCard(title, sub)
+            speak(title)
+        } else {
+            showCard("⏳ Detectando fase…", ctx)
         }
+    }
 
-        val key = title + "|" + (turnName ?: "") + "|" + finalMode
-        if (key == lastKey) return
-
-        lastKey = key
-        showCard(title, sub)
-
-        if (voice && ttsReady) {
-            tts?.speak(
-                title.replace(Regex("[^\\p{L}\\p{N}: ]"), "")
-                    .replace("BANEA", "Banea a")
-                    .replace("ELIGE", "Pica a"),
-                TextToSpeech.QUEUE_FLUSH, null, "bd"
-            )
-        }
+    private fun speak(title: String) {
+        if (!voice || !ttsReady) return
+        val text = title.replace(Regex("[^\\p{L}\\p{N}: ]"), "")
+            .replace("BANEA", "Banea a")
+            .replace("ELIGE", "Pica a")
+        tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "bd")
     }
 
     private fun debug(raw: String) =
@@ -514,10 +586,10 @@ class OverlayService : Service() {
         cardSub?.visibility = if (sub.isBlank()) android.view.View.GONE else android.view.View.VISIBLE
     }
 
-    private fun hideCard() {
+    private fun hideCardNow() {
         val c = card ?: return
         card = null
-        c.animate().translationY(-500f).setDuration(250)
+        c.animate().translationY(-500f).setDuration(200)
             .withEndAction { runCatching { wm.removeView(c) } }.start()
     }
 
