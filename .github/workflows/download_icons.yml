@@ -1,0 +1,36 @@
+name: Download brawler icons
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - scripts/download_icons.py
+
+permissions:
+  contents: write
+
+jobs:
+  icons:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Download icons
+        run: python scripts/download_icons.py
+
+      - name: Commit if changed
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add brawler_icons/
+          if git diff --cached --quiet; then
+            echo "::notice::No icon changes. Nothing to commit."
+            exit 0
+          fi
+          COUNT=$(ls brawler_icons/ | wc -l)
+          git commit -m "chore(icons): download $COUNT brawler icons [skip ci]"
+          git push origin main
